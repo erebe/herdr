@@ -73,6 +73,9 @@ pub(super) fn api_client() -> io::Result<ApiClient> {
         if let Some(client) = &target.client_override {
             return Ok(client.clone());
         }
+        if let Some(machine) = crate::remote::UnixMachine::from_target(&target.profile.target) {
+            return Ok(machine.api_client());
+        }
         if target.bridge.is_none() {
             target.bridge = Some(
                 crate::remote::SavedSshApiBridge::start(

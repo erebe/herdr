@@ -58,6 +58,9 @@ impl SavedSshEndpoint {
                 "SSH target must be at most {MAX_TARGET_BYTES} bytes and contain no control characters"
             ));
         }
+        if let Some(machine) = crate::remote::UnixMachine::from_target(&self.target) {
+            return machine.validate(&self.session);
+        }
         crate::remote::validate_remote_target(&self.target).map(|_| ())?;
         let authority = self.target.strip_prefix("ssh://").unwrap_or(&self.target);
         if authority

@@ -388,3 +388,51 @@ fn rapid_client_shell_connect_disconnect_remains_healthy() {
     assert!(response.to_string().contains("pong"));
     cleanup(server, base);
 }
+
+#[test]
+fn unix_machine_uses_the_saved_socket_for_the_client_and_api() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let runtime = base.join("runtime");
+    let api = runtime.join("herdr.sock");
+    let server = spawn_server(&base.join("config"), &runtime, &api);
+    wait_for_socket(&api, Duration::from_secs(10));
+    wait_for_socket(&runtime.join("herdr-client.sock"), Duration::from_secs(10));
+    create_pane(&api, "sandbox-only");
+
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_herdr"))
+            .args(args)
+            .env_clear()
+            .env("HOME", &base)
+            .env("XDG_STATE_HOME", base.join("state"))
+            .env("HERDR_SOCKET_PATH", base.join("missing-local.sock"))
+            .env("PATH", &base)
+            .output()
+            .unwrap()
+    };
+    let success = |args: &[&str]| {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let uri = format!("unix://{}", api.display());
+    assert!(!run(&["machine", "add", "unix://relative/path"])
+        .status
+        .success());
+    assert!(!run(&["machine", "add", &uri, "--remote-session", "other"])
+        .status
+        .success());
+    assert_eq!(success(&["machine", "list", "--json"]).trim(), "[]");
+    success(&["machine", "add", &uri]);
+    let rows: Value = serde_json::from_str(&success(&["machine", "list", "--json"])).unwrap();
+    assert_eq!(rows[0]["label"], "runtime");
+    assert_eq!(rows[0]["target"], uri);
+    success(&["machine", "status", "runtime"]);
+    success(&["machine", "reconnect", "runtime"]);
+    assert!(success(&["--machine", "runtime", "workspace", "list"]).contains("sandbox-only"));
+    drop(server);
+    assert!(!run(&["machine", "status", "runtime"]).status.success());
+    success(&["machine", "remove", rows[0]["id"].as_str().unwrap()]);
+    cleanup_test_base(&base);
+}

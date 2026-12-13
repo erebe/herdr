@@ -6,11 +6,13 @@ mod restart_policy;
 mod saved;
 #[cfg(unix)]
 mod ssh_agent;
+mod unix_machine;
 
 pub(crate) use args::*;
 pub(crate) use attach::*;
 pub(crate) use host::run_remote_client_bridge;
 pub(crate) use saved::*;
+pub(crate) use unix_machine::UnixMachine;
 
 pub(crate) fn run_remote_api_bridge(args: &[String]) -> std::io::Result<()> {
     match args {

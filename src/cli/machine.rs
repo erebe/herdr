@@ -6,22 +6,24 @@ use crossterm::{cursor, execute, terminal};
 use serde::Serialize;
 
 use crate::client::endpoint::{EndpointCatalog, ProfileId, MAX_LABEL_BYTES};
+use crate::remote::UnixMachine;
 
 const HELP: &str = "Usage:
   herdr machine list [--json]
   herdr machine status [<label-or-id>] [--json]
   herdr machine reconnect <label-or-id>
   herdr machine add <ssh-target> [--label <label>] [--remote-session <name>]
+  herdr machine add unix:///path/to/herdr.sock [--label <label>]
   herdr machine rename <profile-id> --label <label>
   herdr machine remove <profile-id>
   herdr machine enable <profile-id>
   herdr machine disable <profile-id>
 
-Add prepares the remote Herdr installation and starts its server before saving.
+Unix sockets connect to an existing server. SSH setup prepares the remote Herdr installation and starts its server before saving.
 Missing or incompatible installations require approval in an interactive terminal.
 Changes apply automatically to open local Herdr clients.
 Removing or disabling a machine leaves its remote sessions running.
-Saved machines contain only a label, SSH target, explicit Herdr session, and enabled state.
+Saved machines contain only a label, target, explicit Herdr session, and enabled state.
 SSH credentials and key material remain owned by OpenSSH.";
 
 #[derive(Serialize)]
@@ -85,7 +87,7 @@ fn list(args: &[String]) -> std::io::Result<i32> {
         return Ok(0);
     }
     if rows.is_empty() {
-        println!("No saved SSH machines.");
+        println!("No saved machines.");
         return Ok(0);
     }
     for row in rows {
@@ -136,7 +138,11 @@ fn status(args: &[String]) -> std::io::Result<i32> {
             let (status, error) = if !profile.enabled {
                 ("disabled", None)
             } else {
-                match crate::remote::check_saved_ssh(&profile.target, &profile.session) {
+                let check = match UnixMachine::from_target(&profile.target) {
+                    Some(machine) => machine.check(),
+                    None => crate::remote::check_saved_ssh(&profile.target, &profile.session),
+                };
+                match check {
                     Ok(()) => ("reachable", None),
                     Err(error) => {
                         let message = error.to_string();
@@ -170,7 +176,7 @@ fn status(args: &[String]) -> std::io::Result<i32> {
             }
         }
         if rows.is_empty() {
-            println!("No saved SSH machines.");
+            println!("No saved machines.");
         }
     }
     Ok(i32::from(rows.iter().any(|row| row.error.is_some())))
@@ -190,6 +196,14 @@ fn reconnect(args: &[String]) -> std::io::Result<i32> {
             return Ok(2);
         }
     };
+    if let Some(machine) = UnixMachine::from_target(&profile.target) {
+        machine.check()?;
+        println!(
+            "Machine {} is reachable. Open Herdr clients retry automatically.",
+            profile.id
+        );
+        return Ok(0);
+    }
     if !std::io::stdin().is_terminal() {
         eprintln!("reconnect requires an interactive terminal; use herdr machine status for noninteractive checks");
         return Ok(2);
@@ -251,9 +265,16 @@ fn parse_add_args(args: &[String]) -> Result<AddArgs, String> {
         }
     }
     let target = target.ok_or_else(|| {
-        "usage: herdr machine add <ssh-target> [--label <label>] [--remote-session <name>]"
+        "usage: herdr machine add <ssh-target|unix:///path/to/herdr.sock> [--label <label>] [--remote-session <name>]"
             .to_owned()
     })?;
+    if UnixMachine::from_target(&target).is_some() {
+        if session.is_some() {
+            return Err("--remote-session cannot be used with a Unix socket".into());
+        }
+        // The socket selects the session. Skip interactive SSH session discovery.
+        session = Some(crate::session::DEFAULT_SESSION_NAME.to_owned());
+    }
     Ok(AddArgs {
         target,
         label,
@@ -261,8 +282,10 @@ fn parse_add_args(args: &[String]) -> Result<AddArgs, String> {
     })
 }
 
-/// Names the machine after the SSH host, plus the session when it is not the default.
 fn default_label(target: &str, session: &str) -> String {
+    if let Some(machine) = UnixMachine::from_target(target) {
+        return machine.default_label();
+    }
     let url = target
         .strip_prefix("ssh://")
         .map(|authority| authority.trim_end_matches('/'));
@@ -345,11 +368,15 @@ fn add(args: &[String]) -> std::io::Result<i32> {
             return Ok(2);
         }
     }
-    let metadata = match setup
-        .map(Ok)
-        .unwrap_or_else(|| crate::remote::SavedSshSetup::connect(&target))
-        .and_then(|setup| setup.prepare(&session))
-    {
+    let prepared = if let Some(machine) = UnixMachine::from_target(&target) {
+        machine.check().map(|()| None)
+    } else {
+        setup
+            .map(Ok)
+            .unwrap_or_else(|| crate::remote::SavedSshSetup::connect(&target))
+            .and_then(|setup| setup.prepare(&session))
+    };
+    let metadata = match prepared {
         Ok(metadata) => metadata,
         Err(error) => {
             eprintln!("error: {error}; machine was not saved");
@@ -385,7 +412,7 @@ fn add(args: &[String]) -> std::io::Result<i32> {
         crate::client::endpoint::SshMetadataCache::new(id.as_str(), &target, &session)?
             .store(&metadata);
     }
-    println!("Saved SSH machine {id}. Remote server is ready.");
+    println!("Saved machine {id}. Server is ready.");
     println!("Open Herdr clients connect automatically.");
     Ok(0)
 }
@@ -497,7 +524,7 @@ fn rename(args: &[String]) -> std::io::Result<i32> {
         }
     }
     store_catalog(&catalog)?;
-    println!("Renamed SSH machine {id}.");
+    println!("Renamed machine {id}.");
     Ok(0)
 }
 
@@ -530,7 +557,7 @@ fn remove(args: &[String]) -> std::io::Result<i32> {
     if catalog.selected_profile != previous_selection {
         catalog.store_selection().map_err(std::io::Error::other)?;
     }
-    println!("Removed SSH machine {id}.");
+    println!("Removed machine {id}.");
     Ok(0)
 }
 
@@ -551,7 +578,7 @@ fn set_enabled(args: &[String], enabled: bool) -> std::io::Result<i32> {
         catalog.store_selection().map_err(std::io::Error::other)?;
     }
     println!(
-        "{} SSH machine {id}.",
+        "{} machine {id}.",
         if enabled { "Enabled" } else { "Disabled" }
     );
     Ok(0)

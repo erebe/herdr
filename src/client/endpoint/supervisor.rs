@@ -474,13 +474,18 @@ fn connect_once(
             (stream, Box::new(()))
         }
         ConnectTarget::Ssh(profile) => {
-            let connected = crate::remote::connect_saved_ssh(
-                profile.id.as_str(),
-                &profile.target,
-                &profile.session,
-                Arc::clone(&cancelled),
-            )?;
-            (connected.stream, Box::new(connected.bridge))
+            // A sandbox may have its own filesystem even when connected over a Unix socket.
+            if let Some(machine) = crate::remote::UnixMachine::from_target(&profile.target) {
+                (machine.connect(&cancelled)?, Box::new(()))
+            } else {
+                let connected = crate::remote::connect_saved_ssh(
+                    profile.id.as_str(),
+                    &profile.target,
+                    &profile.session,
+                    Arc::clone(&cancelled),
+                )?;
+                (connected.stream, Box::new(connected.bridge))
+            }
         }
     };
     let handshake = super::super::do_handshake(
